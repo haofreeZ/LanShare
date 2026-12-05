@@ -1,0 +1,22 @@
+# ---------- Windows 构建产物 ----------
+windows/*.exe
+windows/obj/
+windows/bin/
+
+# ---------- Android / Gradle ----------
+android/LanShare.apk
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/.idea/
+.idea/
+*.iml
+
+# ---------- 编辑器 / 系统 ----------
+.vscode/
+.DS_Store
+Thumbs.db
+
+# ---------- 临时文件 ----------
+*.part
