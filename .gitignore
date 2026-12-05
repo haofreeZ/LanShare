@@ -1,10 +1,8 @@
-# ---------- Windows 构建产物 ----------
-windows/*.exe
+# ---------- Windows 构建中间产物（LanShare.exe 随仓库发布，不忽略）----------
 windows/obj/
 windows/bin/
 
 # ---------- Android / Gradle ----------
-android/LanShare.apk
 android/.gradle/
 android/build/
 android/app/build/

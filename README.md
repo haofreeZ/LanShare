@@ -56,6 +56,8 @@ adb install -r android\LanShare.apk
 
 ## 使用
 
+仓库里已经附带编译好的 `windows\LanShare.exe` 和 `android\LanShare.apk`，下载即可用；想自己编译见上面的「构建」。
+
 1. **两台设备在同一个局域网**：同一个 WiFi，或者一台 WiFi、一台网线插同一个路由器都可以——只要能互相收到 UDP 广播（同一网段）。路由器开了「AP 隔离 / 客户端隔离」的话收不到，需要在路由器里关掉。
 2. **启动程序**
    - **Windows**：双击 `windows\LanShare.exe`。首次运行会弹防火墙提示，勾选「专用网络」再点「允许访问」，否则手机连不上。
