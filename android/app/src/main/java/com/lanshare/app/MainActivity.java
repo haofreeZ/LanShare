@@ -79,6 +79,8 @@ public class MainActivity extends Activity {
     Discovery discovery;
 
     final List<PeerInfo> peers = new ArrayList<PeerInfo>();
+    // 每台已配对设备最近一次用正确 token 连进来的源地址，只有它能给「广播声称的新地址」背书
+    final Map<String, String> authIp = new HashMap<String, String>();
     final Map<String, Discovery.Device> devices = new LinkedHashMap<String, Discovery.Device>();
     final Set<String> unchecked = new HashSet<String>();
 
@@ -211,6 +213,10 @@ public class MainActivity extends Activity {
             if (conn.getResponseCode() == 403) {
                 final String id = p.id;
                 final String name = p.name;
+                // 这个 403 可能是「旧 token 的请求还在路上」时对方刚好重新配对完成，
+                // 此刻配对表里的 token 已经换了：那就不能拿旧请求的结果去删新配对
+                PeerInfo cur = findPeer(id);
+                if (cur == null || !PairRules.tokenEquals(cur.token, p.token)) return;
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
@@ -311,27 +317,36 @@ public class MainActivity extends Activity {
 
     PeerInfo findPeer(String id) {
         if (id == null) return null;
-        for (PeerInfo p : peers) if (p.id.equals(id)) return p;
-        return null;
+        // peers 会被服务线程（handlePing/handleReceive）和 UI 线程同时读写，遍历必须同步
+        synchronized (peers) {
+            for (PeerInfo p : peers) if (p.id.equals(id)) return p;
+            return null;
+        }
     }
 
     void upsertPeer(PeerInfo incoming) {
-        PeerInfo existing = findPeer(incoming.id);
-        if (existing == null) {
-            peers.add(incoming);
-        } else {
-            if (incoming.name != null && incoming.name.length() > 0) existing.name = incoming.name;
-            if (incoming.host != null && incoming.host.length() > 0) existing.host = incoming.host;
-            if (incoming.port > 0) existing.port = incoming.port;
-            if (incoming.token != null && incoming.token.length() > 0) existing.token = incoming.token;
-            if (incoming.platform != null && incoming.platform.length() > 0) existing.platform = incoming.platform;
+        synchronized (peers) {
+            PeerInfo existing = null;
+            for (PeerInfo p : peers) if (p.id.equals(incoming.id)) { existing = p; break; }
+            if (existing == null) {
+                peers.add(incoming);
+            } else {
+                if (incoming.name != null && incoming.name.length() > 0) existing.name = incoming.name;
+                if (incoming.host != null && incoming.host.length() > 0) existing.host = incoming.host;
+                if (incoming.port > 0) existing.port = incoming.port;
+                if (incoming.token != null && incoming.token.length() > 0) existing.token = incoming.token;
+                if (incoming.platform != null && incoming.platform.length() > 0) existing.platform = incoming.platform;
+            }
         }
         savePeers();
     }
 
     void removePeer(String id) {
-        for (int i = peers.size() - 1; i >= 0; i--) {
-            if (peers.get(i).id.equals(id)) peers.remove(i);
+        synchronized (peers) {
+            for (int i = peers.size() - 1; i >= 0; i--) {
+                if (peers.get(i).id.equals(id)) peers.remove(i);
+            }
+            authIp.remove(id);
         }
         unchecked.remove(id);
         savePeers();
@@ -776,12 +791,19 @@ public class MainActivity extends Activity {
                     @Override
                     public void run() {
                         devices.put(d.id, d);
-                        // 对方端口可能每次启动都变，跟着更新已配对的记录
+                        // 广播只用于发现：地址不能照广播直接改，否则同网段任何人发个 hello
+                        // 就能把已配对设备的地址改到它自己那里，之后推送的文件就会流过去。
+                        // 只有「地址本来就是这个」或「对端刚用正确 token 从这个地址连进来过」才接受。
                         PeerInfo p = findPeer(d.id);
                         if (p != null && (!d.host.equals(p.host) || d.port != p.port)) {
-                            p.host = d.host;
-                            p.port = d.port;
-                            savePeers();
+                            synchronized (peers) {
+                                String lastAuth = authIp.get(p.id);
+                                if (PairRules.acceptAddressFromBroadcast(p.host, lastAuth, d.host)) {
+                                    p.host = d.host;
+                                    p.port = d.port;
+                                    if (d.platform != null && d.platform.length() > 0) p.platform = d.platform;
+                                }
+                            }
                         }
                         if (showPairPage) {
                             pairSignature = "";
@@ -1095,6 +1117,11 @@ public class MainActivity extends Activity {
                     p.token = token;
                     p.platform = device.platform;
                     upsertPeer(p);
+                    // 换了 token 就是一次全新的配对：旧地址不再享有「可信」待遇，
+                    // 否则那个 IP 后来归别人所有时，广播还能把地址改回去
+                    synchronized (peers) {
+                        authIp.remove(p.id);
+                    }
 
                     runOnUiThread(new Runnable() {
                         @Override
@@ -1171,15 +1198,18 @@ public class MainActivity extends Activity {
         if (arr != null) for (int i = 0; i < arr.length(); i++) ips.add(arr.optString(i));
         final String host = Discovery.pickHost(ips, remoteIp);
 
-        // 已配对：直接更新地址和 token，避免两边 token 不一致导致同步失败
-        if (findPeer(id) != null) {
-            PeerInfo p = findPeer(id);
-            p.host = host;
-            if (port > 0) p.port = port;
-            p.token = token;
-            if (name.length() > 0) p.name = name;
-            p.platform = platform;
-            savePeers();
+        final PeerInfo exist = findPeer(id);
+
+        // 只有「请求方持有旧 token」才允许免确认地更新地址；其余一律要用户点头。
+        // 旧 token 只能由用户同意来替换，所以这条分支不会成为替换 token 的后门。
+        PairRules.Action action = PairRules.decide(exist != null,
+                exist == null ? null : exist.token, req.header("X-Token"));
+
+        if (action == PairRules.Action.UPDATE_ADDRESS) {
+            exist.host = host;
+            exist.port = port;
+            if (name.length() > 0) exist.name = name;
+            if (platform.length() > 0) exist.platform = platform;
             res.sendJson(200, "{\"ok\":true,\"already\":true}");
             runOnUiThread(new Runnable() {
                 @Override
@@ -1192,69 +1222,86 @@ public class MainActivity extends Activity {
             return;
         }
 
-        final CountDownLatch latch = new CountDownLatch(1);
-        final boolean[] accepted = new boolean[]{false};
-
-        final int timeoutSec = 60;
-        final AlertDialog[] dlgRef = new AlertDialog[1];
-        final int[] left = new int[]{timeoutSec};
-        final Runnable[] ticker = new Runnable[1];
-
-        runOnUiThread(new Runnable() {
-            @Override
-            public void run() {
-                ticker[0] = new Runnable() {
-                    @Override
-                    public void run() {
-                        if (dlgRef[0] == null || !dlgRef[0].isShowing()) return;
-                        left[0]--;
-                        if (left[0] <= 0) {
-                            dlgRef[0].dismiss();
-                            return;
-                        }
-                        dlgRef[0].setMessage(pairMessage(name, remoteIp, left[0]));
-                        uiHandler.postDelayed(ticker[0], 1000);
-                    }
-                };
-
-                dlgRef[0] = new AlertDialog.Builder(MainActivity.this)
-                        .setTitle("配对请求")
-                        .setMessage(pairMessage(name, remoteIp, timeoutSec))
-                        .setPositiveButton("同意", new DialogInterface.OnClickListener() {
-                            @Override
-                            public void onClick(DialogInterface d, int w) {
-                                uiHandler.removeCallbacks(ticker[0]);
-                                accepted[0] = true;
-                                latch.countDown();
-                            }
-                        })
-                        .setNegativeButton("拒绝", new DialogInterface.OnClickListener() {
-                            @Override
-                            public void onClick(DialogInterface d, int w) {
-                                uiHandler.removeCallbacks(ticker[0]);
-                                accepted[0] = false;
-                                latch.countDown();
-                            }
-                        })
-                        .setCancelable(false)
-                        .create();
-                dlgRef[0].show();
-                uiHandler.postDelayed(ticker[0], 1000);
-            }
-        });
-
-        boolean ok = latch.await(timeoutSec + 5, TimeUnit.SECONDS) && accepted[0];
-        if (!ok) {
-            runOnUiThread(new Runnable() {
-                @Override
-                public void run() {
-                    if (dlgRef[0] != null && dlgRef[0].isShowing()) dlgRef[0].dismiss();
-                }
-            });
-            res.sendJson(200, "{\"ok\":false}");
+        if (!acquirePairDialog()) {
+            // 已经有一个确认框在等用户：直接回绝，别让一堆请求刷出满屏弹窗
+            res.sendJson(200, "{\"ok\":false,\"busy\":true}");
             return;
         }
 
+        try {
+            final String oldHost = exist == null ? null : exist.host;
+
+            final CountDownLatch latch = new CountDownLatch(1);
+            final boolean[] accepted = new boolean[]{false};
+
+            final int timeoutSec = 60;
+            final AlertDialog[] dlgRef = new AlertDialog[1];
+            final int[] left = new int[]{timeoutSec};
+            final Runnable[] ticker = new Runnable[1];
+
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    ticker[0] = new Runnable() {
+                        @Override
+                        public void run() {
+                            if (dlgRef[0] == null || !dlgRef[0].isShowing()) return;
+                            left[0]--;
+                            if (left[0] <= 0) {
+                                // 超时：撤掉弹窗并立刻放行，别让请求方白等
+                                dlgRef[0].dismiss();
+                                accepted[0] = false;
+                                latch.countDown();
+                                return;
+                            }
+                            dlgRef[0].setMessage(pairMessage(name, remoteIp, left[0], oldHost));
+                            uiHandler.postDelayed(ticker[0], 1000);
+                        }
+                    };
+
+                    dlgRef[0] = new AlertDialog.Builder(MainActivity.this)
+                            .setTitle("配对请求")
+                            .setMessage(pairMessage(name, remoteIp, timeoutSec, oldHost))
+                            .setPositiveButton("同意", new DialogInterface.OnClickListener() {
+                                @Override
+                                public void onClick(DialogInterface d, int w) {
+                                    uiHandler.removeCallbacks(ticker[0]);
+                                    accepted[0] = true;
+                                    latch.countDown();
+                                }
+                            })
+                            .setNegativeButton("拒绝", new DialogInterface.OnClickListener() {
+                                @Override
+                                public void onClick(DialogInterface d, int w) {
+                                    uiHandler.removeCallbacks(ticker[0]);
+                                    accepted[0] = false;
+                                    latch.countDown();
+                                }
+                            })
+                            .setCancelable(false)
+                            .create();
+                    dlgRef[0].show();
+                    uiHandler.postDelayed(ticker[0], 1000);
+                }
+            });
+
+            boolean ok = latch.await(timeoutSec + 5, TimeUnit.SECONDS) && accepted[0];
+            if (!ok) {
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (dlgRef[0] != null && dlgRef[0].isShowing()) dlgRef[0].dismiss();
+                    }
+                });
+                // 用户没同意：配对表一个字节都不动
+                res.sendJson(200, "{\"ok\":false}");
+                return;
+            }
+        } finally {
+            releasePairDialog();
+        }
+
+        // 用户点了同意，才允许新增或替换这条配对（替换意味着换掉 token）
         PeerInfo p = new PeerInfo();
         p.id = id;
         p.name = name;
@@ -1262,6 +1309,10 @@ public class MainActivity extends Activity {
         p.port = port;
         p.token = token;
         p.platform = platform;
+        // 替换在同一个锁里完成，中间不留「查不到这个 id」的窗口，否则并发的 ping 会收到 403
+        synchronized (peers) {
+            authIp.remove(id);
+        }
         upsertPeer(p);
 
         res.sendJson(200, "{\"ok\":true}");
@@ -1277,16 +1328,35 @@ public class MainActivity extends Activity {
         });
     }
 
-    static String pairMessage(String name, String ip, int sec) {
-        return "「" + name + "」 (" + ip + ") 请求与你配对。\n\n同意后双方就能互相同步文件。\n\n"
+    static String pairMessage(String name, String ip, int sec, String oldHost) {
+        if (oldHost == null) {
+            return "「" + name + "」 (" + ip + ") 请求与你配对。\n\n同意后双方就能互相同步文件。\n\n"
+                    + sec + " 秒内未响应将自动拒绝";
+        }
+        return "已经与「" + name + "」配对（原地址 " + oldHost + "）。\n\n"
+                + "现在收到来自 " + ip + " 的重新配对请求。\n\n"
+                + "如果不是你刚重启过对方，请点「拒绝」。\n\n"
                 + sec + " 秒内未响应将自动拒绝";
+    }
+
+    // 同一时刻只处理一个配对弹窗，避免被一堆请求刷出满屏确认框
+    boolean pairDialogBusy;
+
+    synchronized boolean acquirePairDialog() {
+        if (pairDialogBusy) return false;
+        pairDialogBusy = true;
+        return true;
+    }
+
+    synchronized void releasePairDialog() {
+        pairDialogBusy = false;
     }
 
     void handleUnpair(LanServer.Req req, LanServer.Res res) throws Exception {
         String pid = req.header("X-Peer-Id");
         String token = req.header("X-Token");
         PeerInfo p = findPeer(pid);
-        if (p == null || token == null || !token.equals(p.token)) {
+        if (p == null || !PairRules.tokenEquals(p.token, token)) {
             res.sendJson(403, "{\"error\":\"unauthorized\"}");
             return;
         }
@@ -1307,9 +1377,14 @@ public class MainActivity extends Activity {
         String pid = req.header("X-Peer-Id");
         String token = req.header("X-Token");
         PeerInfo p = findPeer(pid);
-        if (p == null || token == null || !token.equals(p.token)) {
+        if (p == null || !PairRules.tokenEquals(p.token, token)) {
             res.sendJson(403, "{\"error\":\"unauthorized\"}");
             return;
+        }
+        // 对方带着正确 token 连进来：把这次 TCP 源地址记成它可信的地址。
+        // 这是唯一能让「广播声称的新地址」生效的依据，且不需要把 token 发给任何人。
+        synchronized (peers) {
+            authIp.put(p.id, req.remoteIp);
         }
         res.sendJson(200, "{\"ok\":true}");
     }
@@ -1318,9 +1393,12 @@ public class MainActivity extends Activity {
         String pid = req.header("X-Peer-Id");
         String token = req.header("X-Token");
         PeerInfo peer = findPeer(pid);
-        if (peer == null || token == null || !token.equals(peer.token)) {
+        if (peer == null || !PairRules.tokenEquals(peer.token, token)) {
             res.sendJson(403, "{\"error\":\"unauthorized\"}");
             return;
+        }
+        synchronized (peers) {
+            authIp.put(peer.id, req.remoteIp);
         }
 
         String rel = req.query("path");

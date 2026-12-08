@@ -10,7 +10,7 @@ if not exist "%CSC%" set CSC=%WINDIR%\Microsoft.NET\Framework\v4.0.30319\csc.exe
   /r:System.Drawing.dll ^
   /r:System.Windows.Forms.dll ^
   /r:System.Web.Extensions.dll ^
-  Program.cs Store.cs Net.cs NetScan.cs FolderPicker.cs Icons.cs SettingsForm.cs MainForm.cs
+  Program.cs Store.cs Net.cs NetScan.cs FolderPicker.cs Icons.cs PairRules.cs SettingsForm.cs MainForm.cs
 
 if errorlevel 1 (
   echo.

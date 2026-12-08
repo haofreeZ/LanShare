@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -34,6 +34,10 @@ namespace LanShare
         readonly Dictionary<string, DateTime> _verifiedAt = new Dictionary<string, DateTime>();
         string _pairMessage = "";
         readonly object _peersLock = new object();
+        // 每台已配对设备最近一次用正确 token 连进来的源地址（受 _peersLock 保护）
+        readonly Dictionary<string, string> _authIp = new Dictionary<string, string>();
+        // 同一时刻只处理一个配对弹窗，避免被一堆请求刷出满屏确认框
+        int _pairDialogPending;
         Label _lblCount;
         Label _lblStatus;
         ListView _list;
@@ -365,17 +369,30 @@ namespace LanShare
             }
         }
 
+        // 广播只用于「发现」：已配对设备的地址不能直接照广播改，否则同网段任何人发个
+        // hello 就能把已配对设备的地址改到它自己那里，之后推送的文件就会流过去。
+        // 只有「地址本来就是这个」或「对端刚用正确 token 从这个地址连进来过」才接受。
         void OnDeviceFound(DeviceInfo dev)
         {
             lock (_devLock) { _devices[dev.Id] = dev; }
 
-            var peer = _peers.FirstOrDefault(p => p.Id == dev.Id);
+            Peer peer;
+            lock (_peersLock) peer = _peers.FirstOrDefault(p => p.Id == dev.Id);
             if (peer == null) return;
             if (peer.Host == dev.Host && peer.Port == dev.Port) return;
 
-            peer.Host = dev.Host;
-            peer.Port = dev.Port;
-            peer.Platform = dev.Platform;
+            lock (_peersLock)
+            {
+                if (!_peers.Contains(peer)) return;
+                string authIp;
+                _authIp.TryGetValue(dev.Id, out authIp);
+                if (!PairRules.AcceptAddressFromBroadcast(peer.Host, authIp, dev.Host)) return;
+
+                // 只允许同地址改端口，或换成对端认证过的地址；两种情况端口都跟着广播走
+                peer.Host = dev.Host;
+                peer.Port = dev.Port;
+                if (!string.IsNullOrEmpty(dev.Platform)) peer.Platform = dev.Platform;
+            }
             Store.SavePeers(_peers);
             Ui(delegate { RebuildChips(); });
         }
@@ -419,52 +436,64 @@ namespace LanShare
 
             var name = Json.Str(d, "name") ?? req.RemoteIp;
             var host = Util.PickHost(Json.StrList(d, "ips"), req.RemoteIp);
+            var platform = Json.Str(d, "platform");
 
-            // 已经配对过：直接用这次请求里的新地址和 token 覆盖，避免两边 token 不一致导致同步失败
-            bool already;
-            lock (_peersLock)
+            Peer exist;
+            lock (_peersLock) exist = _peers.FirstOrDefault(p => p.Id == id);
+
+            // 只有「请求方持有旧 token」才允许免确认地更新地址；其余一律要用户点头。
+            // 旧 token 只能由用户同意来替换，所以这条分支不会成为替换 token 的后门。
+            var action = PairRules.Decide(exist != null, exist == null ? null : exist.Token, req.Header("X-Token"));
+
+            if (action == PairAction.UpdateAddress)
             {
-                var exist = _peers.FirstOrDefault(p => p.Id == id);
-                already = exist != null;
-                if (exist != null)
+                lock (_peersLock)
                 {
                     exist.Name = name;
                     exist.Host = host;
                     exist.Port = port;
-                    exist.Token = token;
-                    var pl = Json.Str(d, "platform");
-                    if (!string.IsNullOrEmpty(pl)) exist.Platform = pl;
-                    Store.SavePeers(_peers);
+                    if (!string.IsNullOrEmpty(platform)) exist.Platform = platform;
                 }
-            }
-            if (already)
-            {
+                Store.SavePeers(_peers);
                 res.SendJson(200, "{\"ok\":true,\"already\":true}");
                 Ui(delegate { RebuildChips(); });
                 return;
             }
 
-            var answer = DialogResult.No;
-            if (IsHandleCreated)
-            {
-                try
-                {
-                    answer = (DialogResult)Invoke(new Func<DialogResult>(delegate
-                    {
-                        ForceForeground();
-                        using (var dlg = new PairDialog("设备「" + name + "」(" + host + ") 请求连接，是否同意？"))
-                            return dlg.ShowDialog(this);
-                    }));
-                }
-                catch { }
-            }
-
-            if (answer != DialogResult.Yes)
+            if (!IsHandleCreated)
             {
                 res.SendJson(200, "{\"ok\":false}");
                 return;
             }
+            if (Interlocked.CompareExchange(ref _pairDialogPending, 1, 0) != 0)
+            {
+                // 已经有一个确认框在等用户：直接回绝，别让一堆请求刷出满屏弹窗
+                res.SendJson(200, "{\"ok\":false,\"busy\":true}");
+                return;
+            }
 
+            DialogResult answer;
+            try
+            {
+                var prompt = PairPrompt(name, host, exist == null ? null : exist.Host);
+                answer = (DialogResult)Invoke(new Func<DialogResult>(delegate
+                {
+                    ForceForeground();
+                    using (var dlg = new PairDialog(prompt))
+                        return dlg.ShowDialog(this);
+                }));
+            }
+            catch { answer = DialogResult.No; }
+            finally { Interlocked.Exchange(ref _pairDialogPending, 0); }
+
+            if (answer != DialogResult.Yes)
+            {
+                // 用户没同意：配对表一个字节都不动
+                res.SendJson(200, "{\"ok\":false}");
+                return;
+            }
+
+            // 用户点了同意，才允许新增或替换这条配对（替换意味着换掉 token）
             var peer = new Peer
             {
                 Id = id,
@@ -472,14 +501,18 @@ namespace LanShare
                 Host = host,
                 Port = port,
                 Token = token,
-                Platform = Json.Str(d, "platform") ?? "windows",
+                Platform = platform ?? "windows",
                 PairedAt = Util.NowMs()
             };
             lock (_peersLock)
             {
+                if (exist != null) _peers.RemoveAll(p => p.Id == id);
                 _peers.Add(peer);
-                Store.SavePeers(_peers);
+                // 换了 token 就是一次全新的配对：旧地址不再享有「可信」待遇，
+                // 否则那个 IP 后来归别人所有时，广播还能把地址改回去
+                _authIp.Remove(id);
             }
+            Store.SavePeers(_peers);
 
             res.SendJson(200, "{\"ok\":true}");
 
@@ -490,6 +523,15 @@ namespace LanShare
             });
         }
 
+        static string PairPrompt(string name, string host, string oldHost)
+        {
+            if (oldHost == null)
+                return "设备「" + name + "」(" + host + ") 请求连接，是否同意？";
+            return "已经与「" + name + "」配对（原地址 " + oldHost + "）。\n"
+                 + "现在收到来自 " + host + " 的重新配对请求。\n"
+                 + "如果不是你刚重启过对方，请点「否」。";
+        }
+
         void HandleUnpair(HttpRequest req, HttpResponse res)
         {
             var peerId = req.Header("X-Peer-Id");
@@ -497,7 +539,7 @@ namespace LanShare
 
             Peer peer;
             lock (_peersLock) peer = _peers.FirstOrDefault(p => p.Id == peerId);
-            if (peer == null || string.IsNullOrEmpty(token) || token != peer.Token)
+            if (peer == null || !PairRules.TokenEquals(peer.Token, token))
             {
                 res.SendJson(403, "{\"error\":\"unauthorized\"}");
                 return;
@@ -515,12 +557,15 @@ namespace LanShare
 
             Peer peer;
             lock (_peersLock) peer = _peers.FirstOrDefault(p => p.Id == peerId);
-            if (peer == null || string.IsNullOrEmpty(token) || token != peer.Token)
+            if (peer == null || !PairRules.TokenEquals(peer.Token, token))
             {
                 res.SendJson(403, "{\"error\":\"unauthorized\"}");
                 return;
             }
 
+            // 对方带着正确 token 连进来：把这次 TCP 源地址记成它可信的地址。
+            // 这是唯一能让「广播声称的新地址」生效的依据，且不需要把 token 发给任何人。
+            lock (_peersLock) _authIp[peer.Id] = req.RemoteIp;
             res.SendJson(200, "{\"ok\":true}");
         }
 
@@ -528,12 +573,14 @@ namespace LanShare
         {
             var peerId = req.Header("X-Peer-Id");
             var token = req.Header("X-Token");
-            var peer = peerId == null ? null : _peers.FirstOrDefault(p => p.Id == peerId);
-            if (peer == null || string.IsNullOrEmpty(token) || token != peer.Token)
+            Peer peer;
+            lock (_peersLock) peer = peerId == null ? null : _peers.FirstOrDefault(p => p.Id == peerId);
+            if (peer == null || !PairRules.TokenEquals(peer.Token, token))
             {
                 res.SendJson(403, "{\"error\":\"unauthorized\"}");
                 return;
             }
+            lock (_peersLock) _authIp[peer.Id] = req.RemoteIp;
 
             var rel = req.QueryValue("path");
             if (string.IsNullOrEmpty(rel))
@@ -888,6 +935,13 @@ namespace LanShare
                 if (resp == null || (int)resp.StatusCode != 403) return;
 
                 var target = peer;
+                // 这个 403 可能是「旧 token 的请求还在路上」时对方刚好重新配对完成，
+                // 此刻配对表里的 token 已经换了：那就不能拿旧请求的结果去删新配对
+                lock (_peersLock)
+                {
+                    var cur = _peers.FirstOrDefault(p => p.Id == target.Id);
+                    if (cur == null || !PairRules.TokenEquals(cur.Token, target.Token)) return;
+                }
                 UnpairPeer(target, false);
                 Ui(delegate { SetStatus("「" + target.Name + "」已重置，配对已失效，请重新配对"); });
             }
@@ -1056,6 +1110,7 @@ namespace LanShare
             lock (_peersLock)
             {
                 _peers.RemoveAll(p => p.Id == peer.Id);
+                _authIp.Remove(peer.Id);
                 Store.SavePeers(_peers);
             }
             _unchecked.Remove(peer.Id);
@@ -1176,18 +1231,33 @@ namespace LanShare
 
                     lock (_peersLock)
                     {
-                        if (!string.IsNullOrEmpty(target.Id) && !_peers.Any(p => p.Id == target.Id))
+                        if (!string.IsNullOrEmpty(target.Id))
                         {
-                            _peers.Add(new Peer
+                            // 对方可能本来就在列表里（重新配对）：token 必须跟着换成本次这个，
+                            // 否则对方已经存了新 token，我们还在用旧的，下一次请求就会 403
+                            var exist = _peers.FirstOrDefault(p => p.Id == target.Id);
+                            if (exist == null)
                             {
-                                Id = target.Id,
-                                Name = target.Name,
-                                Host = target.Host,
-                                Port = target.Port,
-                                Token = token,
-                                Platform = target.Platform ?? "windows",
-                                PairedAt = Util.NowMs()
-                            });
+                                _peers.Add(new Peer
+                                {
+                                    Id = target.Id,
+                                    Name = target.Name,
+                                    Host = target.Host,
+                                    Port = target.Port,
+                                    Token = token,
+                                    Platform = target.Platform ?? "windows",
+                                    PairedAt = Util.NowMs()
+                                });
+                            }
+                            else
+                            {
+                                exist.Name = target.Name;
+                                exist.Host = target.Host;
+                                exist.Port = target.Port;
+                                exist.Token = token;
+                                exist.Platform = target.Platform ?? exist.Platform;
+                                _authIp.Remove(exist.Id);
+                            }
                             Store.SavePeers(_peers);
                         }
                     }
@@ -1444,20 +1514,24 @@ namespace LanShare
     {
         public PairDialog(string message)
         {
+            int lines = (message ?? "").Split('\n').Length;
+            int labelH = Math.Max(46, lines * 22 + 6);
+            int buttonsTop = 26 + labelH + 46;
+
             Text = "配对请求";
             FormBorderStyle = FormBorderStyle.FixedDialog;
             StartPosition = FormStartPosition.CenterParent;
             MaximizeBox = false;
             MinimizeBox = false;
             ShowInTaskbar = false;
-            ClientSize = new Size(430, 172);
+            ClientSize = new Size(430, buttonsTop + 32 + 22);
             BackColor = Color.White;
 
             var lbl = new Label
             {
                 Text = message,
                 AutoSize = false,
-                Bounds = new Rectangle(22, 26, 386, 46),
+                Bounds = new Rectangle(22, 26, 386, labelH),
                 ForeColor = Color.FromArgb(32, 38, 46)
             };
 
@@ -1465,7 +1539,7 @@ namespace LanShare
             {
                 Text = "60 秒内未响应将自动拒绝",
                 AutoSize = true,
-                Location = new Point(22, 78),
+                Location = new Point(22, buttonsTop - 40),
                 ForeColor = Color.FromArgb(150, 157, 168)
             };
 
@@ -1473,13 +1547,13 @@ namespace LanShare
             {
                 Text = "是",
                 DialogResult = DialogResult.Yes,
-                Bounds = new Rectangle(ClientSize.Width - 26 - 88 - 10 - 88, 118, 88, 32)
+                Bounds = new Rectangle(ClientSize.Width - 26 - 88 - 10 - 88, buttonsTop, 88, 32)
             };
             var btnNo = new Button
             {
                 Text = "否",
                 DialogResult = DialogResult.No,
-                Bounds = new Rectangle(ClientSize.Width - 26 - 88, 118, 88, 32)
+                Bounds = new Rectangle(ClientSize.Width - 26 - 88, buttonsTop, 88, 32)
             };
 
             var timer = new System.Windows.Forms.Timer { Interval = 1000 };
